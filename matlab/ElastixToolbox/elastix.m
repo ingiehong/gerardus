@@ -113,18 +113,34 @@ function [t, movingReg, iterInfo] = elastix(regParam, fixed, moving, opts)
 %   provided or empty, then the registered image is deleted and
 %   MOVINGREG=''. For multi-channel images (e.g. RGB colour images),
 %   MOVINGREG will correspond to the first channel only, as this is the
-%   output provided by elastix. To obtain the multi-channel result, it is
-%   necessary to apply the transform to MOVING with transformix().
+%   output provided by elastix. When MOVING is an image array or a scimat
+%   struct, the other channels are transformed with transformix and
+%   concatenated along the 5th dimension of MOVINGREG. When MOVING is a
+%   file name, apply the transform to MOVING with transformix() to obtain
+%   the multi-channel result.
 %
 %   ITERINFO is a struct with the details of the elastix optimization
-%   (OUTDIR/IterationInfo.0.R0.txt), e.g.
+%   (OUTDIR/IterationInfo.0.R<level>.txt), e.g.
 %
 %        ItNr: [10x1 double]
 %      Metric: [10x1 double]
-%    stepSize: [10x1 double]
+%    StepSize: [10x1 double]
 %    Gradient: [10x1 double]
 %        Time: [10x1 double]
+%       Level: {1x4 cell}
+%  LevelIndex: [0 1 2 3]
 %
+%   The top fields describe the first (coarsest) resolution level, R0,
+%   as in earlier versions; ITERINFO.Level{L} has the same fields for
+%   each level, so the final metric value, that of the finest level, is
+%   ITERINFO.Level{end}.Metric(end). See elastix_read_reg_output.
+%
+%   Errors: if the elastix program is not found on the system PATH, the
+%   error identifier is 'elastix:notFound'. If elastix fails, it is
+%   'elastix:failed', and the message ('Registration failed: ...') quotes
+%   the lines of elastix.log that describe the problem. The temporary files
+%   and folders created by this function are deleted in both cases; files
+%   provided by the user are never deleted.
 %
 % See also: transformix, elastix_read_file2param, elastix_write_param2file,
 % elastix_read_reg_output.
@@ -186,16 +202,24 @@ if (nargin < 4 || isempty(opts) || ~isfield(opts, 'mMask'))
     opts.mMask = '';
 end
 
+% Each temporary file or folder created below gets an onCleanup object, so
+% that it is deleted when this function returns, also when it stops with
+% an error. Files provided by the user are never deleted
+
 % input parameters and initial transform can be either filename or struct.
 % We want to have both, as we need the file for elastix, and the struct for
 % some checks in this function
 [regParam, paramfile, delete_paramfile] = filename_struct_param(regParam);
+cleanParam = onCleanup(@() delete_param_file(paramfile, delete_paramfile)); %#ok<NASGU>
 [opts.t0, t0file, delete_t0file] = filename_struct_param(opts.t0);
+cleanT0 = onCleanup(@() delete_param_file(t0file, delete_t0file)); %#ok<NASGU>
 
 % if images are given as arrays instead of filenames, we need to create 
 % temporary files with the images so that elastix can work with them
 [fixedfile, delete_fixedfile] = create_temp_file_if_array_image(fixed, '.mha');
+cleanFixed = onCleanup(@() delete_temp_image(fixedfile, delete_fixedfile)); %#ok<NASGU>
 [movingfile, delete_movingfile] = create_temp_file_if_array_image(moving, '.mha');
+cleanMoving = onCleanup(@() delete_temp_image(movingfile, delete_movingfile)); %#ok<NASGU>
 
 % check that fixed and moving images have the same number of channels
 if (size(fixedfile, 1) ~= size(movingfile, 1))
@@ -212,7 +236,9 @@ end
 % if masks are given as arrays instead of filenames, we need to create 
 % temporary files with the images so that elastix can work with them
 [fMaskfile, delete_fMaskfile] = create_temp_file_if_array_image(opts.fMask, '.mha');
+cleanFMask = onCleanup(@() delete_temp_image(fMaskfile, delete_fMaskfile)); %#ok<NASGU>
 [mMaskfile, delete_mMaskfile] = create_temp_file_if_array_image(opts.mMask, '.mha');
+cleanMMask = onCleanup(@() delete_temp_image(mMaskfile, delete_mMaskfile)); %#ok<NASGU>
 
 if (ischar(moving))
     
@@ -239,49 +265,48 @@ success = mkdir(tempoutdir);
 if (~success)
     error(['Cannot create temp directory for registration output: ' tempoutdir])
 end
+cleanOutdir = onCleanup(@() delete_temp_dir(tempoutdir)); %#ok<NASGU>
 
-% create text string with the command to run elastix
+% create text string with the command to run elastix. All paths are
+% quoted, as they can contain spaces (e.g. a temp folder under a Windows
+% user name with a space)
 comm = 'elastix ';
 for I = 1:size(fixedfile, 1)
     comm = [...
         comm ...
-        ' -f' num2str(I-1) ' "' fixedfile(I, :) '"' ...
-        ' -m' num2str(I-1) ' "' movingfile(I, :) '"' ...
+        ' -f' num2str(I-1) ' ' shell_quote(fixedfile(I, :)) ...
+        ' -m' num2str(I-1) ' ' shell_quote(movingfile(I, :)) ...
         ];
 end
 comm = [...
     comm ...
-    ' -out ' tempoutdir ...
-    ' -p ' paramfile
+    ' -out ' shell_quote(tempoutdir) ...
+    ' -p ' shell_quote(paramfile)
     ];
 if (~isempty(opts.t0))
     comm = [...
         comm ...
-        ' -t0 ' t0file ...
+        ' -t0 ' shell_quote(t0file) ...
         ];
 end
 if (~isempty(opts.fMask))
     comm = [...
         comm ...
-        ' -fMask "' fMaskfile '"' ...
+        ' -fMask ' shell_quote(fMaskfile) ...
         ];
 end
 if (~isempty(opts.mMask))
     comm = [...
         comm ...
-        ' -mMask "' mMaskfile '"' ...
+        ' -mMask ' shell_quote(mMaskfile) ...
         ];
 end
 
 % run elastix
-if (opts.verbose)
-    status = system(comm);
-else
-    % hide command output from elastix
-    [status, ~] = system(comm);
-end
+[status, cmdout] = run_command(comm, opts.verbose);
 if (status ~= 0)
-    error('Registration failed')
+    error_command_failed('elastix', 'Registration failed', status, cmdout, ...
+        [tempoutdir filesep 'elastix.log'])
 end
 
 if (ischar(moving))
@@ -289,7 +314,9 @@ if (ischar(moving))
     % check that the registration produced the expected output image
     regfile = dir([tempoutdir filesep 'result.0.' regParam.ResultImageFormat]);
     if (isempty(regfile))
-        error('Elastix did not produce an output registration')
+        error('elastix:noOutput', '%s', ['Elastix did not produce an output ' ...
+            'registration (no result.0.' regParam.ResultImageFormat '; check ' ...
+            'ResultImageFormat and WriteResultImage in the parameter file)'])
     end
     
     % read elastix result
@@ -311,8 +338,9 @@ if (ischar(moving))
         % rather than the image itself
         movingReg = opts.outfile;
         
-        % move the result image to the directory requested by the user
-        movefile([tempoutdir filesep regfile.name], movingReg);
+        % move the result image to the directory requested by the user (a
+        % .mhd header with its data file, see move_result_image)
+        move_result_image([tempoutdir filesep regfile.name], movingReg);
         
     else
         
@@ -336,12 +364,21 @@ end
 if ndims(movingfile)>1 && (~ischar(moving))
     for i=2:size(movingfile,1)
         % Use tranformix to register other channel
-        [status, ~] = system(['transformix -in ' movingfile(i,:) ' -out ' tempoutdir  ' -tp ' tempoutdir filesep 'TransformParameters.0.txt']);
+        [status, cmdout] = run_command(['transformix' ...
+            ' -in ' shell_quote(movingfile(i,:)) ...
+            ' -out ' shell_quote(tempoutdir) ...
+            ' -tp ' shell_quote([tempoutdir filesep 'TransformParameters.0.txt'])], false);
+        if (status ~= 0)
+            error_command_failed('transformix', ...
+                ['Transformation failed (channel ' num2str(i) ' of the multi-channel registration)'], ...
+                status, cmdout, [tempoutdir filesep 'transformix.log'])
+        end
 
         % the result file can be in many different formats
         resultfile = dir([tempoutdir filesep 'result.' t.ResultImageFormat]);
         if (isempty(resultfile))
-            error(['No image result file for additional channels: ' outdir filesep 'result.' t.ResultImageFormat])
+            error('elastix:noOutput', '%s', ['No image result file for additional channels: ' ...
+                tempoutdir filesep 'result.' t.ResultImageFormat])
         end
         % read the image
         movingRegTemp = scimat_load([tempoutdir filesep resultfile.name]);
@@ -350,32 +387,27 @@ if ndims(movingfile)>1 && (~ischar(moving))
     end
 end
     
-% delete temp files and directories
-if (delete_fixedfile)
-    delete_image(fixedfile)
-end
-if (delete_movingfile)
-    delete_image(movingfile)
-end
-if (delete_paramfile)
-    elastix_delete_param_file(paramfile)
-end
+% the temp files and directories are deleted by the onCleanup objects when
+% the function returns
 if (delete_t0file)
-    elastix_delete_param_file(t0file)
-    if (ischar(t.InitialTransformParametersFileName))
+    % elastix 5 writes the initial transform as
+    % InitialTransformParameterFileName, which elastix_read_file2param does
+    % not follow: t would point to the temporary t0 file, deleted when this
+    % function returns. Return the initial transform as the struct it was
+    % given as, under the elastix 4 name, which elastix_write_param2file
+    % and elastix_delete_param_file follow and elastix 5 still reads
+    if (isfield(t, 'InitialTransformParameterFileName'))
+        t = rmfield(t, 'InitialTransformParameterFileName');
+        t.InitialTransformParametersFileName = opts.t0;
+    end
+    if (isfield(t, 'InitialTransformParametersFileName') ...
+            && ischar(t.InitialTransformParametersFileName))
         % if the transform is returned as a filename, the only one that is
         % going to be preserved is the top transform. The nested ones will
         % be deleted, so we cannot return filenames for them
         t.InitialTransformParametersFileName = 'NoInitialTransform';
     end
 end
-if (delete_fMaskfile)
-    delete(fMaskfile)
-end
-if (delete_mMaskfile)
-    delete(mMaskfile)
-end
-rmdir(tempoutdir, 's')
 
 end
 
@@ -568,8 +600,8 @@ elseif (isstruct(param))
 elseif (ischar(param))
     
     % we are going to use the file provided by the user, and will not
-    % delete it afterwards
-    filename = ['"' param '"'];
+    % delete it afterwards (the path is quoted on the elastix command line)
+    filename = param;
     delete_tempfile = false;
 
     % we read the file
@@ -583,6 +615,42 @@ end
 
 end
 
+%% move_result_image()
+%
+% move the result image SRC that elastix wrote into its temp output folder
+% to DST. A MetaImage header (.mhd) keeps the voxel data in the separate
+% file that its ElementDataFile line names (e.g. result.0.raw), which would
+% otherwise be deleted with the temp folder: that file is moved next to DST,
+% named after it (e.g. registered.mhd -> registered.raw), and the header
+% saved as DST names the new data file
+function move_result_image(src, dst)
+
+[~, ~, ext] = fileparts(src);
+if (~strcmpi(ext, '.mhd'))
+    movefile(src, dst);
+    return
+end
+hdr = fileread(src);
+[tok, i0, i1] = regexp(hdr, '^ElementDataFile[ \t]*=[ \t]*([^\r\n]*[^\r\n \t])', ...
+    'tokens', 'start', 'end', 'once', 'lineanchors');
+if (isempty(tok) || strcmpi(tok{1}, 'LOCAL'))
+    movefile(src, dst);
+    return
+end
+srcdir = fileparts(src);
+[dstdir, dstname] = fileparts(dst);
+[~, ~, dataext] = fileparts(tok{1});
+datafile = [dstname dataext];
+movefile(fullfile(srcdir, tok{1}), fullfile(dstdir, datafile));
+fid = fopen(dst, 'w');
+if (fid < 0)
+    error('elastix:outfile', 'Cannot write the output file %s', dst)
+end
+fprintf(fid, '%s', [hdr(1:i0-1) 'ElementDataFile = ' datafile hdr(i1+1:end)]);
+fclose(fid);
+
+end
+
 %% delete_image()
 %
 % delete one or more files containing the channels of an image
@@ -591,6 +659,195 @@ function delete_image(filename)
 for I = 1:size(filename, 1)
     delete(filename(I, :))
 end
+
+end
+
+%% delete_temp_image(), delete_param_file(), delete_temp_dir()
+%
+% called by the onCleanup objects. They delete a temporary image (one file
+% per channel, one per row of FILENAME), a temporary parameter file (and
+% the nested initial transform files written with it), or the temporary
+% output directory, if this function created them and they still exist
+function delete_temp_image(filename, delete_tempfile)
+
+if (~delete_tempfile)
+    return
+end
+for I = 1:size(filename, 1)
+    if (exist(filename(I, :), 'file') == 2)
+        delete(filename(I, :))
+    end
+end
+
+end
+
+function delete_param_file(filename, delete_tempfile)
+
+if (delete_tempfile && exist(filename, 'file') == 2)
+    elastix_delete_param_file(filename)
+end
+
+end
+
+function delete_temp_dir(dirname)
+
+if (exist(dirname, 'dir') == 7)
+    [success, msg] = rmdir(dirname, 's');
+    if (~success)
+        warning('elastix:cleanup', 'Cannot delete temp directory %s: %s', ...
+            dirname, msg)
+    end
+end
+
+end
+
+%% shell_quote()
+%
+% quote a path for the shell that system() runs the command in: cmd.exe on
+% Windows (double quotes; a Windows path cannot contain "), a POSIX shell
+% elsewhere (single quotes, so that $, ` and \ in a path are taken
+% literally; a ' in the path is written as '\'')
+function q = shell_quote(p)
+
+if (ispc)
+    q = ['"' p '"'];
+else
+    q = ['''' strrep(p, '''', '''\''''') ''''];
+end
+
+end
+
+%% run_command()
+%
+% run a command (elastix or transformix) and return its exit status and,
+% unless VERBOSE, its output. Octave's system() returns only the standard
+% output, so there the standard error is redirected to it, to be able to
+% report the messages of the shell and of the program
+function [status, cmdout] = run_command(comm, verbose)
+
+if (exist('OCTAVE_VERSION', 'builtin'))
+    comm = [comm ' 2>&1'];
+end
+if (verbose)
+    status = system(comm);
+    cmdout = '';
+else
+    % hide command output
+    [status, cmdout] = system(comm);
+end
+
+end
+
+%% error_command_failed()
+%
+% raise an error after elastix or transformix (PROG) returned a non-zero
+% exit STATUS. PREFIX is the start of the message (e.g. 'Registration
+% failed'), CMDOUT the command output ('' in verbose mode) and LOGFILE the
+% log file that the program writes into its output directory
+function error_command_failed(prog, prefix, status, cmdout, logfile)
+
+haslog = (exist(logfile, 'file') == 2);
+
+% the program did not start. On Windows the shell then exits with status 1,
+% like a failed registration, and its message depends on the language of
+% the system, so we also look for the program in the PATH ourselves
+if (~haslog && (~program_on_path(prog) || ...
+        ~isempty(strfind(cmdout, 'is not recognized as an internal or external command'))))
+    if (ispc)
+        example = 'C:\path\to\elastix';
+    else
+        example = '/path/to/elastix/bin';
+    end
+    error([prog ':notFound'], '%s', [prefix ': ' prog ' was not found on ' ...
+        'the system PATH. Add the folder that contains elastix and ' ...
+        'transformix to the PATH, e.g. with setenv(''PATH'', [''' example ...
+        ''' pathsep getenv(''PATH'')]), and check that system(''' prog ...
+        ' --version'') works.'])
+end
+
+% otherwise, quote what the program wrote about the problem, preferably
+% from its log file, which is complete
+msg = [prefix ': ' prog ' exited with status ' num2str(status) '.'];
+msglines = {};
+if (haslog)
+    msglines = error_lines(fileread(logfile));
+    [~, name, ext] = fileparts(logfile);
+    origin = [name ext];
+end
+if (isempty(msglines) && ~isempty(strtrim(cmdout)))
+    msglines = error_lines(cmdout);
+    origin = 'its output';
+end
+if (isempty(msglines))
+    msg = [msg ' Its output is printed above if opts.verbose = 1; otherwise run with opts.verbose = 1 to see it.'];
+else
+    msg = [msg ' From ' origin ':' sprintf('\n  %s', msglines{:})];
+end
+error([prog ':failed'], '%s', msg)
+
+end
+
+%% program_on_path()
+%
+% whether program PROG is in one of the folders of the system PATH (or, on
+% Windows, in the current folder, which the Windows shell searches first)
+function found = program_on_path(prog)
+
+folders = regexp(getenv('PATH'), pathsep, 'split');
+if (ispc)
+    % cmd.exe searches the current folder first, unless the environment
+    % variable NoDefaultCurrentDirectoryInExePath is set
+    if (isempty(getenv('NoDefaultCurrentDirectoryInExePath')))
+        folders = [{pwd} folders];
+    end
+    exts = regexp(getenv('PATHEXT'), ';', 'split');
+    if (isempty(getenv('PATHEXT')))
+        exts = {'.com', '.exe', '.bat', '.cmd'};
+    end
+else
+    exts = {''};
+end
+found = false;
+for I = 1:length(folders)
+    folder = strrep(folders{I}, '"', '');
+    for J = 1:length(exts)
+        if (~isempty(folder) && exist(fullfile(folder, [prog exts{J}]), 'file') == 2)
+            found = true;
+            return
+        end
+    end
+end
+
+end
+
+%% error_lines()
+%
+% lines of an elastix or transformix log (or command output) that describe
+% an error: the lines that contain "error" (in any case), the last
+% "Stopping condition", and each exception "Description:" with the lines
+% that follow it up to the next empty line. The copy of the parameter file
+% in the log is skipped. If there are no such lines, the last 5 lines. At
+% most the last 20 of them are returned
+function txtlines = error_lines(txt)
+
+txtlines = regexprep(regexp(txt, '\n', 'split'), '\s+$', '');
+inparam = cumsum(~cellfun(@isempty, strfind(txtlines, 'start of ParameterFile'))) ...
+    - cumsum(~cellfun(@isempty, strfind(txtlines, 'end of ParameterFile')));
+keep = ~cellfun(@isempty, regexpi(txtlines, 'error', 'once')) & (inparam == 0);
+keep(find(~cellfun(@isempty, strfind(txtlines, 'Stopping condition')), 1, 'last')) = true;
+for I = find(~cellfun(@isempty, regexp(txtlines, '^\s*Description:', 'once')))
+    J = I;
+    while (J <= length(txtlines) && J < I + 12 && ~isempty(txtlines{J}))
+        keep(J) = true;
+        J = J + 1;
+    end
+end
+if (~any(keep))
+    nonempty = find(~cellfun(@isempty, txtlines));
+    keep(nonempty(max(1, end - 4):end)) = true;
+end
+txtlines = txtlines(keep);
+txtlines = txtlines(max(1, end - 19):end);
 
 end
 
