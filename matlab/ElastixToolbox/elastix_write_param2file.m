@@ -129,7 +129,8 @@ for I = 1:length(fieldname)
                 fprintf(fid, ' "%s"', val{J});
             else
                 % if field value is numeric, we need to convert to string
-                val{J} = num2str(val{J});
+                % (at full precision: see num2str_exact below)
+                val{J} = num2str_exact(val{J});
                 fprintf(fid, ' %s', val{J});
             end
             
@@ -144,7 +145,8 @@ for I = 1:length(fieldname)
             fprintf(fid, '(%s "%s")\n', fieldname{I}, val);
         else
             % if field value is numeric, we need to convert to string
-            val = num2str(val);
+            % (at full precision: see num2str_exact below)
+            val = num2str_exact(val);
             fprintf(fid, '(%s %s)\n', fieldname{I}, val);
         end
         
@@ -156,6 +158,30 @@ end
 st = fclose(fid);
 if (st == -1)
     error(['Cannot close file for writing: ' filename])
+end
+
+end
+
+% numbers as text that read back as the same doubles: num2str keeps only
+% about 5 significant digits (0.759765625 -> 0.75977, 5.0143589 -> 5.0144),
+% so transformix would apply a rounded transform on a rounded output grid.
+% 15 significant digits where they read back exactly, otherwise 17 (always
+% exact). Vectorised, as a B-spline transform can have 10^5-10^6 parameters
+function s = num2str_exact(x)
+
+x = double(x(:)');
+s = strtrim(sprintf('%.15g ', x));
+back = sscanf(s, '%f')';
+if (numel(back) ~= numel(x))
+    % text that sscanf does not read back: 17 digits are always exact
+    s = strtrim(sprintf('%.17g ', x));
+    return
+end
+bad = (back ~= x) & ~(isnan(back) & isnan(x));
+if (any(bad))
+    c = regexp(s, ' ', 'split');
+    c(bad) = regexp(strtrim(sprintf('%.17g ', x(bad))), ' ', 'split');
+    s = strjoin(c, ' ');
 end
 
 end
