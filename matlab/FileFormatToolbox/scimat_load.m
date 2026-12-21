@@ -77,7 +77,7 @@ nargoutchk(0, 1);
 
 % parse input arguments
 parser = inputParser;
-addRequired(parser, 'file', @isstr);
+addRequired(parser, 'file', @ischar);
 addParameter(parser, 'HeaderOnly', false , @islogical);
 parser.parse(file, varargin{:});
 headerOnly = parser.Results.HeaderOnly;
@@ -137,11 +137,13 @@ switch lower(ext)
             % read text header line
             tline = fgetl(fid);
             
-            % if end of text header stop reading
+            % if end of text header stop reading (also at the end of the
+            % file, where fgetl returns -1, and at an empty line, which
+            % like any line without an equals sign ends the header)
             % Warning: this only works if the first voxel=0. Otherwise, we
             % would read some voxels as part of a header line. To avoid it,
             % we now break after finding ElementDataFile
-            if (tline(1) == 0), break, end
+            if (~ischar(tline) || isempty(tline) || tline(1) == 0), break, end
             
             % pointer to current position in header
             eoh = ftell(fid);
@@ -155,6 +157,7 @@ switch lower(ext)
             switch getlabel(tline, idx)
                 case 'ObjectType'
                     if (~strcmpi(strtrim(tline(idx+1:end)), 'Image'))
+                        fclose(fid); % a header error: do not leave the file open
                         error('ObjectType ~= Image. Functionality not implemented')
                     end
                 case 'NDims'
@@ -183,11 +186,12 @@ switch lower(ext)
                             data_size = 4;
                         case 'met_float'
                             data_type = 'single';
-                            data_size = 5;
+                            data_size = 4;
                         case 'met_double'
                             data_type = 'double';
-                            data_size = 6;
+                            data_size = 8;
                         otherwise
+                            fclose(fid);
                             error('Unrecognized ElementType')
                     end
                 case {'Offset', 'Position', 'Origin'}
@@ -200,10 +204,12 @@ switch lower(ext)
                     end
                 case 'ElementByteOrderMSB'
                     if (getnumval(tline, idx) ~= true)
+                        fclose(fid);
                         error('ElementByteOrderMSB = False. Functionality not implemented')
                     end
                 case 'BinaryDataByteOrderMSB'
                     if (getnumval(tline, idx) ~= true)
+                        fclose(fid);
                         error('BinaryDataByteOrderMSB = False. Functionality not implemented')
                     end
                 case 'ElementNumberOfChannels'
@@ -220,14 +226,17 @@ switch lower(ext)
                 case 'CenterOfRotation'
                     rotc = getnumval(tline, idx);
                     if (any(rotc ~= 0))
+                        fclose(fid);
                         error('Image has center of rotation different from 0. That option has not been implemented yet in this reader')
                     end
                 case 'HeaderSize'
                     if (getnumval(tline, idx) ~= -1)
+                        fclose(fid);
                         error('HeaderSize ~= -1. Functionality not implemented')
                     end
                 case 'BinaryData'
                     if (getnumval(tline, idx) ~= true)
+                        fclose(fid);
                         error('BinaryData = False. Functionality not implemented')
                     end
                 case 'AnatomicalOrientation'
@@ -244,6 +253,7 @@ switch lower(ext)
         % there's a pointer to an external file, we assume that the data is
         % there
         if (isempty(rawfile))
+            fclose(fid);
             error('No pointer to data in header')
         elseif (strcmp(rawfile, 'LOCAL')) % data after text header
             % do nothing
@@ -251,10 +261,11 @@ switch lower(ext)
             % close mha file
             fclose(fid);
             
-            % open raw file to read
-            fid = fopen([pathstr filesep rawfile], 'r');
+            % open raw file to read (fullfile: the header may be given
+            % without a folder, e.g. scimat_load('image.mhd'))
+            fid = fopen(fullfile(pathstr, rawfile), 'r');
             if (fid <= 0)
-                error(['Cannot open file: ' pathstr filesep rawfile])
+                error(['Cannot open file: ' fullfile(pathstr, rawfile)])
             end
         end
         
@@ -267,27 +278,37 @@ switch lower(ext)
             % read data, and decompress if necessary
             if (dataIsCompressed)
                 
-                % reposition the reading pointer. In principle, it should be
-                % after the last \n (ASCII 10, LF new line feed) after
-                % "ElementDataFile = LOCAL". However, if the first byte of the
-                % image data is ASCII 13 (CR = carriage return), then fgetl
-                % will have interpreted LF+CR as the end of line, and the
-                % pointer will be one byte too far ahead
-                fseek(fid, -compressedSize, 'eof');
-                
-                % read all the raw data into a vector
+                % read all the compressed data into a vector of bytes.
+                % zlib_decompress() converts the decompressed bytes to the
+                % voxel type
                 if (isempty(compressedSize))
                     
+                    % read from the end of the header (or the start of the
+                    % external data file) to the end of the file. zlib data
+                    % never start with a CR, so the pointer is in the right
+                    % place (see the comment below)
                     warning('File did not provide CompressedDataSize. Trying to read to the end of file')
-                    scimat.data = fread(fid, prod(sz) * nchannel, ...
-                        [data_type '=>' data_type]);
+                    scimat.data = fread(fid, Inf, 'uint8=>uint8');
                     
                 else
                     
-                    scimat.data = fread(fid, compressedSize, ...
-                        [data_type '=>' data_type]);
+                    % reposition the reading pointer. In principle, it should be
+                    % after the last \n (ASCII 10, LF new line feed) after
+                    % "ElementDataFile = LOCAL". However, if the first byte of the
+                    % image data is ASCII 13 (CR = carriage return), then fgetl
+                    % will have interpreted LF+CR as the end of line, and the
+                    % pointer will be one byte too far ahead
+                    fseek(fid, -compressedSize, 'eof');
+
+                    scimat.data = fread(fid, compressedSize, 'uint8=>uint8');
                     
                 end
+
+                % close the file before decompressing, so that an error in
+                % zlib_decompress (e.g. no Java runtime) does not leave it
+                % open (and locked on Windows)
+                fclose(fid);
+                fid = -1;
 
                 % decompress the data
                 scimat.data = zlib_decompress(scimat.data, data_type);
@@ -306,6 +327,7 @@ switch lower(ext)
                 scimat.data = fread(fid, prod(sz) * nchannel, ...
                     [data_type '=>' data_type]);
                 if (length(scimat.data) ~= prod(sz) * nchannel)
+                    fclose(fid);
                     error(['We read ' num2str(length(scimat.data)) ...
                         ' byte from the file instead of ' ...
                         num2str(prod(sz) * nchannel) ' byte'])
@@ -324,8 +346,10 @@ switch lower(ext)
             
         end
 
-        % close file
-        fclose(fid);
+        % close file (unless it was closed before decompressing the data)
+        if (fid ~= -1)
+            fclose(fid);
+        end
         
         % defaults
         if (isempty(offset))
@@ -588,12 +612,36 @@ end
 % Decompress compressed MHA images. Code copied from mha_read_volume() by
 % Dirk-Jan Kroon, 10 Nov 2010 (Updated 23 Feb 2011)
 % http://uk.mathworks.com/matlabcentral/fileexchange/29344-read-medical-data-3d/content/mha/mha_read_volume.m
+%
+% Z is the compressed data as a vector of bytes (uint8). The Java classes
+% are written with their full names instead of being imported: Matlab
+% resolves an import statement when it loads the file, and on a Matlab
+% without a Java runtime (e.g. a default R2026b installation) that would
+% make scimat_load fail for every file, not only for compressed ones. This
+% way only compressed data need Java.
 function M = zlib_decompress(Z,DataType)
 
-import com.mathworks.mlwidgets.io.InterruptibleStreamCopier
+isOctave = exist('OCTAVE_VERSION', 'builtin') ~= 0;
+if ~usejava('jvm')
+    if isOctave
+        how = 'Start GNU Octave with a Java runtime (Java 9 or newer, e.g. via JAVA_HOME)';
+    else
+        how = 'Configure a Java runtime for MATLAB (see jenv)';
+    end
+    error('scimat_load:NoJava', ['The image data are zlib-compressed, which ' ...
+        'needs Java. ' how ' or save the image uncompressed.'])
+end
+if isOctave
+    % GNU Octave has neither the java.x.y() syntax nor the com.mathworks
+    % classes: InputStream.readAllBytes (Java 9 or newer) inflates the data
+    a = javaObject('java.io.ByteArrayInputStream', Z);
+    b = javaObject('java.util.zip.InflaterInputStream', a);
+    M = typecast(javaMethod('readAllBytes', b), DataType);
+    return
+end
 a=java.io.ByteArrayInputStream(Z);
 b=java.util.zip.InflaterInputStream(a);
-isc = InterruptibleStreamCopier.getInterruptibleStreamCopier;
+isc = com.mathworks.mlwidgets.io.InterruptibleStreamCopier.getInterruptibleStreamCopier;
 c = java.io.ByteArrayOutputStream;
 isc.copyStream(b,c);
 M=typecast(c.toByteArray,DataType);
