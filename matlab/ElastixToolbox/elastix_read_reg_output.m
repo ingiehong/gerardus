@@ -16,7 +16,13 @@ function [t, scimat, iterInfo] = elastix_read_reg_output(outdir)
 %   details on the SCIMAt format.
 %
 %   ITERINFO is a struct with the details of the elastix optimization
-%   (OUTDIR/IterationInfo.0.R0.txt). See elastix for details.
+%   (OUTDIR/IterationInfo.0.R<level>.txt). Its fields ItNr, Metric,
+%   StepSize, Gradient and Time describe the first (coarsest) resolution
+%   level, R0, as in earlier versions of this function, so that code that
+%   compares ITERINFO.Metric(end) between registrations keeps its results;
+%   ITERINFO.Level{L} has the same fields for each level (Level{end} is the
+%   finest level, the one that produced the result), and ITERINFO.LevelIndex
+%   the level numbers (0 = coarsest). See elastix for details.
 %
 % See also: elastix, blockface_find_frame_shifts.
 
@@ -77,44 +83,105 @@ if (nargout > 1)
 end
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% IterationInfo.0.R0.txt
+%% IterationInfo.0.R<level>.txt
+%
+% elastix writes one file per resolution level, from R0 (the coarsest
+% level) to the finest level, which produces the result. The fields of
+% iterInfo describe R0, as before (iterInfo.Metric(end) is the last metric
+% value of the coarsest level); all levels are kept in iterInfo.Level{:},
+% so the final value of the metric is iterInfo.Level{end}.Metric(end), and
+% the level numbers in iterInfo.LevelIndex
 
 % read optimization info file
 if (nargout > 2)
     
-    % the result file can be in many different formats
-    iterfile = dir([outdir filesep 'IterationInfo.0.R0.txt']);
+    iterfiles = dir([outdir filesep 'IterationInfo.0.R*.txt']);
+    if (isempty(iterfiles))
+        error(['No iteration info file: ' outdir filesep 'IterationInfo.0.R*.txt'])
+    end
+    % numeric sort, so that R10 comes after R9
+    lev = zeros(1, numel(iterfiles));
+    for L = 1:numel(iterfiles)
+        lev(L) = sscanf(iterfiles(L).name, 'IterationInfo.0.R%d.txt');
+    end
+    [lev, idx] = sort(lev);
+    iterfiles = iterfiles(idx);
     
-    if (isempty(iterfile))
-        error(['No iteration info file: ' outdir filesep 'IterationInfo.0.R0.txt'])
+    levels = cell(1, numel(iterfiles));
+    for L = 1:numel(iterfiles)
+        levels{L} = read_iteration_info([outdir filesep iterfiles(L).name], ...
+            iterfiles(L).bytes);
     end
-    if (length(resultfile) > 1)
-        error(['More than one iteration info file: ' outdir filesep 'IterationInfo.0.R0.txt'])
-    end
-    
-    % if the file is empty
-    info = dir([outdir filesep 'IterationInfo.0.R0.txt']);
-    if (info.bytes == 0)
-        
-        iterInfo.ItNr = [];
-        iterInfo.Metric = [];
-        iterInfo.StepSize = [];
-        iterInfo.Gradient = [];
-        iterInfo.Time = [];
-        
-    else
-        
-        % read the table
-        table = dlmread([outdir filesep 'IterationInfo.0.R0.txt'], ...
-            '\t', 1, 0);
-        
-        % create struct
-        iterInfo.ItNr = table(:, 1);
-        iterInfo.Metric = table(:, 2);
-        iterInfo.StepSize = table(:, 3);
-        iterInfo.Gradient = table(:, 4);
-        iterInfo.Time = table(:, 5);
-        
-    end
+
+    iterInfo = levels{1};            % R0, the coarsest level: as in earlier versions
+    iterInfo.Level = levels;
+    iterInfo.LevelIndex = lev;
+
+end
+
+end
+
+%% read_iteration_info()
+%
+% read one IterationInfo file. The columns depend on the optimizer and on
+% the number of metrics (e.g. "1:ItNr 2:Metric 3a:Time 3b:StepSize
+% 4:||Gradient|| Time[ms]" for AdaptiveStochasticGradientDescent with one
+% metric; ConjugateGradient and QuasiNewtonLBFGS write "1a:SrchDirNr
+% 1b:LineItNr" before "2:Metric"), so all fields are found by their names
+% in the header line, or else taken from columns 1 to 5
+function lv = read_iteration_info(filename, nbytes)
+
+lv = struct('ItNr', [], 'Metric', [], 'StepSize', [], 'Gradient', [], 'Time', []);
+
+% if the file is empty
+if (nbytes == 0)
+    return
+end
+
+% column names
+fid = fopen(filename, 'r');
+if (fid == -1)
+    error(['Cannot open file: ' filename])
+end
+header = fgetl(fid);
+row1 = fgetl(fid);
+while (ischar(row1) && isempty(strtrim(row1)))
+    row1 = fgetl(fid);               % blank lines before the first row
+end
+fclose(fid);
+names = regexp(strtrim(header), '\t', 'split');
+
+% a file with the header line only (no iterations)
+if (~ischar(row1) || isempty(strtrim(row1)))
+    return
+end
+
+% read the table
+table = dlmread(filename, '\t', 1, 0);
+
+% create struct
+lv.ItNr = table(:, find_column(names, 'ItNr', 1));
+lv.Metric = table(:, find_column(names, 'Metric', 2));
+lv.StepSize = table(:, find_column(names, 'StepSize', 3));
+lv.Gradient = table(:, find_column(names, 'Gradient', 4));
+lv.Time = table(:, find_column(names, 'Time[ms]', 5));
+
+end
+
+% index of the column named LABEL (ignoring a number prefix such as "3b:"
+% and the bars of "||Gradient||"), else of the first column whose name
+% contains LABEL, else DEFAULT. With several metrics, elastix writes the
+% columns of each metric ("4:||Gradient0||", "4:||Gradient1||") before the
+% total ("4:||Gradient||"), so an exact name must win over a partial one
+function idx = find_column(names, label, default)
+
+bare = strrep(regexprep(names, '^\d+[a-z]?:', ''), '||', '');
+idx = find(strcmp(bare, label), 1);
+if (isempty(idx))
+    idx = find(~cellfun(@isempty, strfind(names, label)), 1);
+end
+if (isempty(idx))
+    idx = default;
+end
 
 end
